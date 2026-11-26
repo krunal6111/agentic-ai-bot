@@ -1,0 +1,343 @@
+"""
+Exercise 5: Multi-Agent Supervisor.
+
+Same notes.md, same two tools (update_section, read_section) as
+section_updater.py -- but instead of one agent doing everything, three
+specialist roles hand off through a central supervisor:
+
+  - supervisor: routes only. Decides who acts next (researcher / writer / end)
+    and hands them a scoped instruction. Never touches a tool itself.
+  - researcher: can only call read_section.
+  - writer: can only call update_section (still gated by human approval).
+
+Every specialist routes back to the supervisor after its tool runs -- a
+hub-and-spoke shape, as opposed to section_updater.py's single agent that
+always looped back to itself. Diff the two files to see exactly what changed
+to go from one agent to three.
+"""
+
+from typing import Annotated, Optional
+
+from typing_extensions import TypedDict
+from dotenv import load_dotenv
+from groq import BadRequestError
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.tools import tool
+from langchain_groq import ChatGroq
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, interrupt
+
+from section_updater import ask_approval, print_trace, read_section, run_graph, update_section
+
+load_dotenv(override=True)
+
+RESEARCH_TOOLS = [read_section]
+WRITE_TOOLS = [update_section]
+
+
+class State(TypedDict):
+    messages: Annotated[list, add_messages]
+    approved: bool
+    instructions: Optional[str]
+    next_specialist: Optional[str]
+
+
+# The supervisor routes by calling one of these "handoff" tools. They're never
+# executed -- the supervisor node reads which one the model picked and turns that
+# into a routing decision. We use handoff tools instead of structured output
+# (a Pydantic schema) because openai/gpt-oss-20b is trained to express routing as
+# literal tool calls; forcing a JSON schema made it emit a malformed tool call
+# every time and hard-error (400). Given real tools, it routes deterministically.
+@tool
+def route_to_researcher(instructions: str) -> str:
+    """Delegate to the researcher, who can only READ a section. 'instructions'
+    must name the exact section to read."""
+    return ""
+
+
+@tool
+def route_to_writer(instructions: str) -> str:
+    """Delegate to the writer, who REPLACES a section's entire content.
+    'instructions' must give the section name and the EXACT full new content the
+    section should end up with (existing items plus the change, minus removals)."""
+    return ""
+
+
+@tool
+def finish() -> str:
+    """End the turn and reply to the user. Call this when the request is fully
+    handled, it's a question already answerable from the conversation, or you need
+    to stop and ask the user something. Takes NO arguments -- the reply to the user
+    is written separately."""
+    return ""
+
+
+SUPERVISOR_TOOLS = [route_to_researcher, route_to_writer, finish]
+
+# The specialists (researcher/writer) run on gpt-oss-20b: it's reliable at calling
+# an action tool (read_section / update_section) with simple args. The SUPERVISOR
+# runs on the larger qwen3.8-27b, because routing needs stronger judgement --
+# gpt-oss-20b kept re-routing to the writer after a write already succeeded (an
+# infinite loop), while qwen correctly recognizes the finished state and calls
+# finish. reply_model is toolless: we never ask a model to emit prose inside a tool
+# call (gpt-oss produced malformed JSON doing that), so the user-facing reply is a
+# plain, separate completion instead.
+base_model = ChatGroq(model="openai/gpt-oss-20b", temperature=0)
+reply_model = base_model
+researcher_model = base_model.bind_tools(RESEARCH_TOOLS)
+writer_model = base_model.bind_tools(WRITE_TOOLS)
+
+# tool_choice="required" forces the supervisor to commit to one handoff tool each
+# turn. The occasional "required but didn't call a tool" 400 is non-deterministic,
+# so the retry loop in supervisor() clears it (we saw up to 2 in a row, so allow 3).
+supervisor_model = ChatGroq(model="qwen/qwen3.8-27b", temperature=0).bind_tools(
+    SUPERVISOR_TOOLS, tool_choice="required"
+)
+
+SUPERVISOR_RETRIES = 3
+
+FINAL_REPLY_PROMPT = (
+    "You are replying to the user on behalf of a notes-editing assistant. The notes "
+    "file has three ## sections: TODO, Ideas, Log. Based only on the conversation so "
+    "far, reply in one or two short sentences: confirm what was just changed, or "
+    "answer the user's question using content that was read earlier. Do not call "
+    "tools, and do not invent sections or content you haven't seen."
+)
+
+
+SUPERVISOR_PROMPT = (
+    "You are the supervisor of a two-person team editing a markdown notes file "
+    "made of ## sections: TODO, Ideas, Log. You never read or write the file "
+    "yourself -- you decide who acts next by calling exactly one handoff tool.\n\n"
+    "- route_to_researcher: the researcher can ONLY read a section's content.\n"
+    "- route_to_writer: the writer can ONLY replace a section's entire content. "
+    "It cannot add or remove a single line on its own, so your instructions to it "
+    "must spell out the EXACT full final content the section should end up with.\n"
+    "- finish: end the turn and reply to the user.\n\n"
+    "Rules:\n"
+    "- Only a read_section result (a plain string you can quote verbatim) counts "
+    "as knowing a section's CURRENT content. If that section was written to by "
+    "update_section any time after that read, the read is stale -- treat it as if "
+    "you never read it.\n"
+    "- If the user wants to add, remove, or otherwise partially change a section, "
+    "and you do not hold a non-stale read_section result for that exact section, "
+    "call route_to_researcher with instructions naming the exact section to read. "
+    "When in doubt, re-read -- one extra read is cheap, a stale guess is not.\n"
+    "- Once you hold a non-stale read_section result, or the user already gave "
+    "you the exact full content, call route_to_writer with instructions giving "
+    "the section name and the EXACT full new content (existing items plus the "
+    "change, minus anything removed).\n"
+    "- If the request is a plain question you can already answer, or there is "
+    "nothing left to do (e.g. a 'Updated section ...' result confirms the edit "
+    "already happened), call finish.\n"
+    "- If the writer's edit was just rejected by the user (look for an "
+    "'[Edit rejected by user]' message), take their feedback into account and act "
+    "again -- route_to_writer with revised instructions, route_to_researcher if "
+    "you need more information, or finish if you should ask the user something."
+)
+
+RESEARCHER_PROMPT = (
+    "You are the research specialist. You can only call read_section. Follow "
+    "the supervisor's instructions exactly: call read_section for the section "
+    "named in your instructions."
+)
+
+WRITER_PROMPT = (
+    "You are the writing specialist. You can only call update_section. Follow "
+    "the supervisor's instructions exactly: call update_section with the exact "
+    "section name and exact full new content given to you. Do not improvise "
+    "content beyond what the instructions specify."
+)
+
+
+def _supervisor_fallback() -> State:
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "Something went wrong while deciding what to do next. "
+                    "Could you rephrase your request?"
+                ),
+                name="supervisor",
+            )
+        ],
+        "next_specialist": "end",
+        "instructions": None,
+    }
+
+
+def supervisor(state: State) -> State:
+    messages = [SystemMessage(SUPERVISOR_PROMPT)] + state["messages"]
+
+    # tool_choice="required" makes the model pick a handoff tool; the rare 400 or
+    # empty-tool_calls reply is non-deterministic, so retry before giving up.
+    response = None
+    for attempt in range(SUPERVISOR_RETRIES + 1):
+        try:
+            response = supervisor_model.invoke(messages)
+            if response.tool_calls:
+                break
+        except BadRequestError:
+            pass
+        if attempt == SUPERVISOR_RETRIES:
+            return _supervisor_fallback()
+
+    call = response.tool_calls[0]
+    # NOTE: we never add `response` (the handoff tool-call message) to state --
+    # it would be an AIMessage with an unanswered tool_call, which the next LLM
+    # call would reject. The handoff is consumed here and turned into routing.
+    if call["name"] == "finish":
+        reply = reply_model.invoke([SystemMessage(FINAL_REPLY_PROMPT)] + state["messages"])
+        return {
+            "messages": [AIMessage(content=reply.content or "Done.", name="supervisor")],
+            "next_specialist": "end",
+            "instructions": None,
+        }
+
+    target = "researcher" if call["name"] == "route_to_researcher" else "writer"
+    return {"next_specialist": target, "instructions": call["args"].get("instructions")}
+
+
+def route_after_supervisor(state: State) -> str:
+    return state["next_specialist"]
+
+
+def researcher(state: State) -> State:
+    handoff = HumanMessage(f"Supervisor instructions: {state.get('instructions') or '(none given)'}")
+    try:
+        response = researcher_model.invoke([SystemMessage(RESEARCHER_PROMPT), handoff] + state["messages"])
+    except BadRequestError:
+        # The researcher is only bound to read_section -- if it tries to call
+        # anything else, Groq rejects the tool call outright (400), not a
+        # retryable network error. Bounce to the supervisor with a note instead
+        # of crashing the whole run.
+        return {
+            "messages": [
+                HumanMessage(
+                    "[system note] The researcher couldn't act on those instructions. "
+                    "Name the exact section to read and try again."
+                )
+            ]
+        }
+    response.name = "researcher"
+    return {"messages": [response]}
+
+
+def route_after_researcher(state: State) -> str:
+    last_message = state["messages"][-1]
+    return "tools" if getattr(last_message, "tool_calls", None) else "supervisor"
+
+
+def writer(state: State) -> State:
+    handoff = HumanMessage(f"Supervisor instructions: {state.get('instructions') or '(none given)'}")
+    try:
+        response = writer_model.invoke([SystemMessage(WRITER_PROMPT), handoff] + state["messages"])
+    except BadRequestError:
+        # The writer is only bound to update_section -- if it tries to call
+        # anything else (e.g. it doesn't trust its instructions and wants to
+        # re-check by reading), Groq rejects the tool call outright (400), not a
+        # retryable network error. Bounce to the supervisor with a note instead
+        # of crashing the whole run, so it can route to the researcher for a
+        # fresh read and retry the writer with better instructions.
+        return {
+            "messages": [
+                HumanMessage(
+                    "[system note] The writer couldn't act on those instructions -- "
+                    "it needs the section's exact current content spelled out. Route "
+                    "to the researcher for a fresh read, then retry the writer."
+                )
+            ]
+        }
+    response.name = "writer"
+    return {"messages": [response]}
+
+
+def route_after_writer(state: State) -> str:
+    last_message = state["messages"][-1]
+    return "approval" if getattr(last_message, "tool_calls", None) else "supervisor"
+
+
+def approval(state: State) -> State:
+    last_message = state["messages"][-1]
+    tool_call = next(tc for tc in last_message.tool_calls if tc["name"] == "update_section")
+
+    decision = interrupt({"tool": tool_call["name"], "args": tool_call["args"]})
+
+    if decision.get("approved"):
+        return {"approved": True}
+
+    feedback = decision.get("feedback") or "The user rejected this edit."
+    return {
+        "approved": False,
+        "messages": [HumanMessage(f"[Edit rejected by user] {feedback}")],
+    }
+
+
+def route_after_approval(state: State) -> str:
+    return "tools" if state.get("approved") else "supervisor"
+
+
+graph = StateGraph(State)
+graph.add_node("supervisor", supervisor)
+graph.add_node("researcher", researcher)
+graph.add_node("writer", writer)
+graph.add_node("approval", approval)
+graph.add_node("tools", ToolNode(RESEARCH_TOOLS + WRITE_TOOLS))
+
+graph.add_edge(START, "supervisor")
+graph.add_conditional_edges(
+    "supervisor", route_after_supervisor, {"researcher": "researcher", "writer": "writer", "end": END}
+)
+graph.add_conditional_edges("researcher", route_after_researcher, {"tools": "tools", "supervisor": "supervisor"})
+graph.add_conditional_edges("writer", route_after_writer, {"approval": "approval", "supervisor": "supervisor"})
+graph.add_conditional_edges("approval", route_after_approval, {"tools": "tools", "supervisor": "supervisor"})
+graph.add_edge("tools", "supervisor")
+
+
+def build_app(checkpointer):
+    return graph.compile(checkpointer=checkpointer)
+
+
+def main(checkpointer):
+    print("Multi-Agent Section Updater (supervisor + researcher + writer). Type 'quit' to exit.\n")
+
+    app = build_app(checkpointer)
+
+    thread_id = input("Thread id (reuse the same id to continue a conversation): ").strip() or "default"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    existing = app.get_state(config)
+    if existing.values.get("messages"):
+        print(f"[resuming thread '{thread_id}', {len(existing.values['messages'])} messages already stored]\n")
+    else:
+        print(f"[starting new thread '{thread_id}']\n")
+
+    if existing.next:
+        task = existing.tasks[0] if existing.tasks else None
+        if task and task.interrupts:
+            print(f"[thread '{thread_id}' was paused awaiting approval -- resuming it now]")
+            decision = ask_approval(task.interrupts[0].value)
+            result = run_graph(app, Command(resume=decision), config)
+        else:
+            # next is set but there's no interrupt -- the previous run crashed
+            # mid-step (e.g. a network error) before this node finished, not a
+            # paused approval. Resuming with no new input retries that step.
+            print(f"[thread '{thread_id}' didn't finish its last step last time -- retrying it now]")
+            result = run_graph(app, None, config)
+        print_trace(result)
+
+    while True:
+        user_input = input("You: ").strip()
+        if user_input.lower() in {"quit", "exit"}:
+            break
+
+        result = run_graph(app, {"messages": [HumanMessage(user_input)]}, config)
+        print_trace(result)
+
+
+if __name__ == "__main__":
+    with SqliteSaver.from_conn_string("checkpoints_multi.sqlite") as checkpointer:
+        main(checkpointer)

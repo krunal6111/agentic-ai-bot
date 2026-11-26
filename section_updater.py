@@ -8,10 +8,12 @@ back into state -> agent responds.
 """
 
 import os
+import time
 from typing import Annotated
 
 from typing_extensions import TypedDict
 from dotenv import load_dotenv
+from groq import APIConnectionError
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_groq import ChatGroq
@@ -200,6 +202,25 @@ def ask_approval(payload: dict) -> dict:
 
 
 RECURSION_LIMIT = 16
+CONNECTION_RETRIES = 2
+CONNECTION_RETRY_DELAY_SECONDS = 2
+
+
+def _invoke_with_retry(app, update, run_config: dict):
+    """A dropped/failed DNS lookup or connection to Groq is transient, not a bug
+    in the graph -- retry a couple of times with a short pause before giving up.
+    Safe to retry: the checkpointer hasn't advanced past the step that failed,
+    so a retry just re-attempts that same pending step."""
+    for attempt in range(CONNECTION_RETRIES + 1):
+        try:
+            return app.invoke(update, config=run_config)
+        except APIConnectionError:
+            if attempt == CONNECTION_RETRIES:
+                raise
+            print(
+                f"\n[connection to Groq failed -- retrying ({attempt + 1}/{CONNECTION_RETRIES})...]"
+            )
+            time.sleep(CONNECTION_RETRY_DELAY_SECONDS)
 
 
 def run_graph(app, update, config: dict):
@@ -208,16 +229,23 @@ def run_graph(app, update, config: dict):
     of silently burning steps until LangGraph's recursion limit kills the run."""
     run_config = {**config, "recursion_limit": RECURSION_LIMIT}
     try:
-        result = app.invoke(update, config=run_config)
+        result = _invoke_with_retry(app, update, run_config)
         while "__interrupt__" in result:
             payload = result["__interrupt__"][0].value
             decision = ask_approval(payload)
-            result = app.invoke(Command(resume=decision), config=run_config)
+            result = _invoke_with_retry(app, Command(resume=decision), run_config)
         return result
     except GraphRecursionError:
         print(
             f"\n[the agent didn't converge within {RECURSION_LIMIT} steps -- "
             "it may be stuck looping. Try rephrasing your request.]\n"
+        )
+        return app.get_state(config).values
+    except APIConnectionError:
+        print(
+            "\n[could not reach Groq after retrying -- check your internet connection "
+            "and try again. Your progress up to this point is saved; just resend the "
+            "same thread id to pick up where this left off.]\n"
         )
         return app.get_state(config).values
 
@@ -226,7 +254,11 @@ def print_trace(result):
     print("\n--- full conversation state for this thread ---")
     for m in result["messages"]:
         tool_calls = getattr(m, "tool_calls", None)
-        print(f"[{m.type}] {m.content!r}" + (f" tool_calls={tool_calls}" if tool_calls else ""))
+        # m.name is set by ToolNode to the tool that ran, and (in the multi-agent
+        # graph) by each specialist node on its own AIMessage -- shows exactly
+        # which node/tool produced this message, instead of just its type.
+        tag = f"{m.type}:{m.name}" if getattr(m, "name", None) else m.type
+        print(f"[{tag}] {m.content!r}" + (f" tool_calls={tool_calls}" if tool_calls else ""))
     print("--- end state ---\n")
     print(f"Agent: {result['messages'][-1].content}\n")
 
@@ -248,10 +280,17 @@ def main(checkpointer):
 
     # If a previous run left this thread paused on an approval, settle it first.
     if existing.next:
-        print(f"[thread '{thread_id}' was paused awaiting approval -- resuming it now]")
-        pending_payload = existing.tasks[0].interrupts[0].value
-        decision = ask_approval(pending_payload)
-        result = run_graph(app, Command(resume=decision), config)
+        task = existing.tasks[0] if existing.tasks else None
+        if task and task.interrupts:
+            print(f"[thread '{thread_id}' was paused awaiting approval -- resuming it now]")
+            decision = ask_approval(task.interrupts[0].value)
+            result = run_graph(app, Command(resume=decision), config)
+        else:
+            # next is set but there's no interrupt -- the previous run crashed
+            # mid-step (e.g. a network error) before this node finished, not a
+            # paused approval. Resuming with no new input retries that step.
+            print(f"[thread '{thread_id}' didn't finish its last step last time -- retrying it now]")
+            result = run_graph(app, None, config)
         print_trace(result)
 
     while True:
