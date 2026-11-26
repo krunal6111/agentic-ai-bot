@@ -44,6 +44,7 @@ class State(TypedDict):
     approved: bool
     instructions: Optional[str]
     next_specialist: Optional[str]
+    last_tool_call: Optional[dict]
 
 
 # The supervisor routes by calling one of these "handoff" tools. They're never
@@ -251,7 +252,7 @@ def researcher(state: State) -> State:
 
 def route_after_researcher(state: State) -> str:
     last_message = state["messages"][-1]
-    return "tools" if getattr(last_message, "tool_calls", None) else "supervisor"
+    return "check_repeat" if getattr(last_message, "tool_calls", None) else "supervisor"
 
 
 def writer(state: State) -> State:
@@ -280,7 +281,41 @@ def writer(state: State) -> State:
 
 def route_after_writer(state: State) -> str:
     last_message = state["messages"][-1]
-    return "approval" if getattr(last_message, "tool_calls", None) else "supervisor"
+    return "check_repeat" if getattr(last_message, "tool_calls", None) else "supervisor"
+
+
+def check_repeat(state: State):
+    """Shared by both specialists (mirrors section_updater.py's own check_repeat):
+    catch a tool being called with the exact same args as last time, back to
+    back -- the classic stuck-loop failure mode. Without this, a repeat just
+    keeps burning steps until RECURSION_LIMIT kills the whole run; with it, the
+    supervisor gets a clear nudge to reconsider on its very next turn instead."""
+    last_message = state["messages"][-1]
+    tool_call = last_message.tool_calls[0]
+    current_call = {"name": tool_call["name"], "args": tool_call["args"]}
+
+    if current_call == state.get("last_tool_call"):
+        return {
+            "last_tool_call": None,
+            "messages": [
+                HumanMessage(
+                    "[system note] That exact tool call was just made and its result "
+                    "is already above -- calling it again won't give new information. "
+                    "Route to the supervisor to reconsider instead of repeating it."
+                )
+            ],
+        }
+
+    return {"last_tool_call": current_call}
+
+
+def route_after_check(state: State) -> str:
+    last_message = state["messages"][-1]
+    if last_message.type == "human":
+        # check_repeat injected a correction instead of letting the call through
+        return "supervisor"
+    tool_call = last_message.tool_calls[0]
+    return "approval" if tool_call["name"] == "update_section" else "tools"
 
 
 def approval(state: State) -> State:
@@ -307,6 +342,7 @@ graph = StateGraph(State)
 graph.add_node("supervisor", supervisor)
 graph.add_node("researcher", researcher)
 graph.add_node("writer", writer)
+graph.add_node("check_repeat", check_repeat)
 graph.add_node("approval", approval)
 graph.add_node("tools", ToolNode(RESEARCH_TOOLS + WRITE_TOOLS))
 
@@ -314,8 +350,15 @@ graph.add_edge(START, "supervisor")
 graph.add_conditional_edges(
     "supervisor", route_after_supervisor, {"researcher": "researcher", "writer": "writer", "end": END}
 )
-graph.add_conditional_edges("researcher", route_after_researcher, {"tools": "tools", "supervisor": "supervisor"})
-graph.add_conditional_edges("writer", route_after_writer, {"approval": "approval", "supervisor": "supervisor"})
+graph.add_conditional_edges(
+    "researcher", route_after_researcher, {"check_repeat": "check_repeat", "supervisor": "supervisor"}
+)
+graph.add_conditional_edges(
+    "writer", route_after_writer, {"check_repeat": "check_repeat", "supervisor": "supervisor"}
+)
+graph.add_conditional_edges(
+    "check_repeat", route_after_check, {"approval": "approval", "tools": "tools", "supervisor": "supervisor"}
+)
 graph.add_conditional_edges("approval", route_after_approval, {"tools": "tools", "supervisor": "supervisor"})
 graph.add_edge("tools", "supervisor")
 
@@ -357,7 +400,9 @@ def main(checkpointer):
         if user_input.lower() in {"quit", "exit"}:
             break
 
-        result = run_graph(app, {"messages": [HumanMessage(user_input)]}, config)
+        # last_tool_call is reset here so check_repeat only guards within THIS
+        # turn's tool-call loop, not against a legitimate repeat in a later turn.
+        result = run_graph(app, {"messages": [HumanMessage(user_input)], "last_tool_call": None}, config)
         print_trace(result)
 
 
