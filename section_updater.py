@@ -8,6 +8,7 @@ back into state -> agent responds.
 """
 
 import os
+import sys
 import time
 from typing import Annotated
 
@@ -206,14 +207,25 @@ CONNECTION_RETRIES = 2
 CONNECTION_RETRY_DELAY_SECONDS = 2
 
 
-def _invoke_with_retry(app, update, run_config: dict):
-    """A dropped/failed DNS lookup or connection to Groq is transient, not a bug
-    in the graph -- retry a couple of times with a short pause before giving up.
-    Safe to retry: the checkpointer hasn't advanced past the step that failed,
-    so a retry just re-attempts that same pending step."""
+def _stream_with_retry(app, update, run_config: dict):
+    """Drive the graph via app.stream(..., stream_mode="updates") instead of a
+    single app.invoke() call, printing each node's name live as it fires. With
+    this stream_mode, every yielded chunk is {node_name: state_update} for a node
+    that just ran -- except an interrupt, which comes through as its own chunk
+    {"__interrupt__": (Interrupt(...),)}, the exact same shape app.invoke() returns
+    on a pause. Returning that chunk as-is (instead of the final state) keeps
+    run_graph's "__interrupt__" in result check working unchanged.
+    Also retries a transient connection failure, same as the old invoke-based
+    version: safe to retry, since the checkpointer hasn't advanced past the
+    pending step."""
     for attempt in range(CONNECTION_RETRIES + 1):
         try:
-            return app.invoke(update, config=run_config)
+            for chunk in app.stream(update, config=run_config, stream_mode="updates"):
+                if "__interrupt__" in chunk:
+                    return chunk
+                for node_name in chunk:
+                    print(f"  -> {node_name}")
+            return app.get_state(run_config).values
         except APIConnectionError:
             if attempt == CONNECTION_RETRIES:
                 raise
@@ -224,16 +236,16 @@ def _invoke_with_retry(app, update, run_config: dict):
 
 
 def run_graph(app, update, config: dict):
-    """Invoke the graph, handling any number of interrupts along the way, and
+    """Stream the graph, handling any number of interrupts along the way, and
     bailing out cleanly if the agent gets stuck in an unproductive loop instead
     of silently burning steps until LangGraph's recursion limit kills the run."""
     run_config = {**config, "recursion_limit": RECURSION_LIMIT}
     try:
-        result = _invoke_with_retry(app, update, run_config)
+        result = _stream_with_retry(app, update, run_config)
         while "__interrupt__" in result:
             payload = result["__interrupt__"][0].value
             decision = ask_approval(payload)
-            result = _invoke_with_retry(app, Command(resume=decision), run_config)
+            result = _stream_with_retry(app, Command(resume=decision), run_config)
         return result
     except GraphRecursionError:
         print(
@@ -313,5 +325,10 @@ def main(checkpointer):
 
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy codepage (e.g. cp1252) that can't
+    # encode a lot of characters LLMs commonly produce (checkmarks, em dashes,
+    # curly quotes) -- printing one would crash with UnicodeEncodeError. UTF-8
+    # covers all of them.
+    sys.stdout.reconfigure(encoding="utf-8")
     with SqliteSaver.from_conn_string("checkpoints.sqlite") as checkpointer:
         main(checkpointer)

@@ -2,10 +2,9 @@
 
 ## TODO
 
-buy milk  
-walk the dog  
-buy eggs  
-call the plumber
+buy milk
+walk the dog
+buy eggs
 
 ## Ideas
 
@@ -13,4 +12,4 @@ launch the podcast
 
 ## Log
 
-day 1
+day 1 - set up the repo

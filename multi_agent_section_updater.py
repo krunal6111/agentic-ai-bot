@@ -16,6 +16,7 @@ always looped back to itself. Diff the two files to see exactly what changed
 to go from one agent to three.
 """
 
+import sys
 from typing import Annotated, Optional
 
 from typing_extensions import TypedDict
@@ -98,6 +99,7 @@ supervisor_model = ChatGroq(model="qwen/qwen3.8-27b", temperature=0).bind_tools(
 )
 
 SUPERVISOR_RETRIES = 3
+REPLY_RETRIES = 2
 
 FINAL_REPLY_PROMPT = (
     "You are replying to the user on behalf of a notes-editing assistant. The notes "
@@ -169,6 +171,28 @@ def _supervisor_fallback() -> State:
     }
 
 
+def _final_reply(state: State) -> str:
+    """reply_model is toolless, but openai/gpt-oss-20b is trained so heavily toward
+    tool-calling that given a history dense with prior tool calls, it can still try
+    to emit one even with no tools declared in the request -- Groq then 400s
+    ("Tool choice is none, but model called a tool") instead of LangChain
+    recovering client-side. Same non-deterministic failure class we saw in the
+    supervisor's own handoff call, so: retry a couple of times, then fall back to
+    a plain confirmation built from the last tool result rather than crash."""
+    for _ in range(REPLY_RETRIES + 1):
+        try:
+            reply = reply_model.invoke([SystemMessage(FINAL_REPLY_PROMPT)] + state["messages"])
+            if reply.content:
+                return reply.content
+        except BadRequestError:
+            pass
+
+    last = state["messages"][-1] if state["messages"] else None
+    if last is not None and getattr(last, "type", None) == "tool":
+        return f"Done -- {last.content}"
+    return "Done."
+
+
 def supervisor(state: State) -> State:
     messages = [SystemMessage(SUPERVISOR_PROMPT)] + state["messages"]
 
@@ -190,9 +214,8 @@ def supervisor(state: State) -> State:
     # it would be an AIMessage with an unanswered tool_call, which the next LLM
     # call would reject. The handoff is consumed here and turned into routing.
     if call["name"] == "finish":
-        reply = reply_model.invoke([SystemMessage(FINAL_REPLY_PROMPT)] + state["messages"])
         return {
-            "messages": [AIMessage(content=reply.content or "Done.", name="supervisor")],
+            "messages": [AIMessage(content=_final_reply(state), name="supervisor")],
             "next_specialist": "end",
             "instructions": None,
         }
@@ -339,5 +362,10 @@ def main(checkpointer):
 
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy codepage (e.g. cp1252) that can't
+    # encode a lot of characters LLMs commonly produce (checkmarks, em dashes,
+    # curly quotes) -- printing one would crash with UnicodeEncodeError. UTF-8
+    # covers all of them.
+    sys.stdout.reconfigure(encoding="utf-8")
     with SqliteSaver.from_conn_string("checkpoints_multi.sqlite") as checkpointer:
         main(checkpointer)
