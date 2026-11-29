@@ -3,3 +3,5 @@ langchain-groq
 python-dotenv
 langgraph-checkpoint-sqlite
 grandalf  # only needed for graph.get_graph().draw_ascii()
+mcp
+langchain-mcp-adapters
