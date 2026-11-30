@@ -12,8 +12,9 @@ end. There's no sync app.invoke() or tool call anywhere in this file.
 
 Run it, then compare against section_updater.py: same requests, same
 behavior. The proof this is really going over MCP (not secretly calling a
-local function) is in notes_mcp_server.py's stderr output interleaved below --
-it's a separate process with its own pid.
+local function) is printed via print_trace below: update_section's result
+string includes the MCP server process's own pid, which only shows up if you
+look at the raw tool result -- not the model's paraphrased final reply.
 """
 
 import asyncio
@@ -29,6 +30,8 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
+
+from section_updater import print_trace
 
 load_dotenv(override=True)
 
@@ -107,7 +110,7 @@ async def main():
         history.append(HumanMessage(user_input))
         result = await app.ainvoke({"messages": history})
         history = result["messages"]
-        print(f"\nAgent: {history[-1].content}\n")
+        print_trace(result)
 
 
 if __name__ == "__main__":
