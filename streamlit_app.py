@@ -21,8 +21,10 @@ update becomes a step in a chat-style step timeline (st.status(type="step")),
 the same pattern Claude/ChatGPT use for tool-call timelines.
 """
 
+import logging
 import sqlite3
 import time
+from pathlib import Path
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -57,15 +59,52 @@ def get_app():
 app = get_app()
 
 # ---------------------------------------------------------------------------
+# File logging: a plain-text trace of what actually happened underneath --
+# every node's raw messages, not just the curated step timeline the UI
+# shows. Streamlit's own terminal doesn't print any of this on its own
+# (unlike the CLI exercises' print_trace), so without this there's no way to
+# see what a turn actually did short of reading the checkpointer's raw
+# state. Cached like get_app() so the handler is attached once per process,
+# not re-added on every rerun.
+# ---------------------------------------------------------------------------
+
+LOG_DIR = Path(__file__).parent / "logs"
+LOG_DIR.mkdir(exist_ok=True)
+
+
+@st.cache_resource
+def get_logger():
+    logger = logging.getLogger("notes_agent")
+    logger.setLevel(logging.INFO)
+    handler = logging.FileHandler(LOG_DIR / "streamlit_app.log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    logger.addHandler(handler)
+    return logger
+
+
+logger = get_logger()
+
+
+def log_message(thread_id, m):
+    tag = f"{m.type}:{getattr(m, 'name', None)}" if getattr(m, "name", None) else m.type
+    tool_calls = getattr(m, "tool_calls", None)
+    suffix = f" tool_calls={tool_calls}" if tool_calls else ""
+    logger.info(f"[{thread_id}] [{tag}] {str(m.content)!r}{suffix}")
+
+
+# ---------------------------------------------------------------------------
 # Turning the persisted message list into something renderable. There's no
 # separate "steps" bookkeeping anywhere -- a turn's steps are just its
 # intermediate messages, reclassified on the fly, whether we're replaying
 # finished history or catching up mid-stream after an approval pause.
 # ---------------------------------------------------------------------------
 
-STEP_ICONS = {
-    "read_section": ":material/visibility:",
-    "update_section": ":material/edit_note:",
+STEP_LABELS = {
+    "read_section": ("Read the section", ":material/visibility:"),
+    "update_section": ("Updated the section", ":material/edit_note:"),
+    "inspect_zapier_actions": ("Looked up action details", ":material/travel_explore:"),
+    "execute_zapier_read_action": ("Read from a connected app", ":material/visibility:"),
+    "execute_zapier_write_action": ("Wrote to a connected app", ":material/edit_note:"),
 }
 
 
@@ -75,8 +114,7 @@ def describe_event(message):
     tool-call proposal, which is a decision, not a result)."""
     if message.type == "tool":
         tool_name = getattr(message, "name", None) or "tool"
-        icon = STEP_ICONS.get(tool_name, ":material/bolt:")
-        label = "Read the section" if tool_name == "read_section" else "Updated the section"
+        label, icon = STEP_LABELS.get(tool_name, (f"Called {tool_name}", ":material/bolt:"))
         return label, icon, str(message.content)
     if message.type == "human":
         content = str(message.content)
@@ -166,6 +204,13 @@ def run_live_turn(update, run_config):
     """Streams one turn with a live step timeline, then reruns the app so the
     final render goes through the normal history path (build_turns) instead
     of staying in this one-off live branch."""
+    thread_id = run_config["configurable"]["thread_id"]
+    if isinstance(update, dict):
+        for m in update.get("messages", []):
+            log_message(thread_id, m)
+    else:
+        logger.info(f"[{thread_id}] [resume] {update.resume!r}")
+
     with st.chat_message("assistant", avatar=":material/smart_toy:"):
         status = st.status(":shimmer[Working]", type="compact")
         step_count = 0
@@ -173,12 +218,14 @@ def run_live_turn(update, run_config):
             with status:
                 for chunk in stream_turn(update, run_config):
                     if "__interrupt__" in chunk:
+                        logger.info(f"[{thread_id}] [interrupt] {chunk['__interrupt__'][0].value!r}")
                         status.update(label="Waiting for your approval below", state="running")
                         st.rerun()
                     for node_update in chunk.values():
                         if not isinstance(node_update, dict):
                             continue
                         for m in node_update.get("messages", []):
+                            log_message(thread_id, m)
                             event = describe_event(m)
                             if event is None:
                                 continue
@@ -189,10 +236,12 @@ def run_live_turn(update, run_config):
                             step_count += 1
             status.update(label=f"Worked through {step_count} step(s)", state="complete")
         except GraphRecursionError:
+            logger.info(f"[{thread_id}] [error] recursion limit hit")
             status.update(label="Got stuck looping", state="error")
             st.error(f"Didn't converge within {RECURSION_LIMIT} steps -- try rephrasing your request.")
             return
         except APIConnectionError:
+            logger.info(f"[{thread_id}] [error] connection failed")
             status.update(label="Connection failed", state="error")
             st.error("Could not reach Groq after retrying. Your progress is saved -- just try again.")
             return

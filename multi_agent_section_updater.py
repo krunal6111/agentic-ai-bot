@@ -14,8 +14,18 @@ Every specialist routes back to the supervisor after its tool runs -- a
 hub-and-spoke shape, as opposed to section_updater.py's single agent that
 always looped back to itself. Diff the two files to see exactly what changed
 to go from one agent to three.
+
+Extension: besides notes.md, researcher and writer can also read/write the
+user's Google Docs over a Zapier-hosted MCP server (streamable HTTP, not the
+local stdio server from Exercise 6). Zapier exposes one FIXED meta-tool set
+for every connected app rather than a tool per action, and those tools are
+async-only -- see _sync_wrap_mcp_tool below for why and how that's bridged
+into this otherwise fully synchronous graph.
 """
 
+import asyncio
+import json
+import os
 import sys
 from typing import Annotated, Optional
 
@@ -23,8 +33,9 @@ from typing_extensions import TypedDict
 from dotenv import load_dotenv
 from groq import BadRequestError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 from langchain_groq import ChatGroq
+from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -35,8 +46,132 @@ from section_updater import ask_approval, print_trace, read_section, run_graph, 
 
 load_dotenv(override=True)
 
-RESEARCH_TOOLS = [read_section]
-WRITE_TOOLS = [update_section]
+# Zapier's MCP server exposes one FIXED meta-tool set for every connected app,
+# not a tool per action: the model must call inspect_zapier_actions to resolve
+# an enabled action's exact schema, then execute_zapier_read_action /
+# execute_zapier_write_action with that resolved schema. We only bind those
+# three -- the server also offers account-management tools (enable/disable
+# actions, manage connections, create/delete skills) that have no business
+# being handed to a notes-editing agent.
+ZAPIER_TOOL_NAMES = {"inspect_zapier_actions", "execute_zapier_read_action", "execute_zapier_write_action"}
+
+
+#  A real Zapier result can be enormous -- "get_document_tabs_content" on one
+# ordinary-sized doc came back as 2.8 MILLION characters (Google's tabs
+# export includes full formatting metadata, not just text), and worse: a
+# blind character cut landed entirely inside tab #1's content, so the model
+# never saw that 5 more tabs existed and confidently reported "just one tab"
+# -- a wrong answer that looks right. There's no way to ask Zapier for just a
+# summary, so the fix has to happen on our side, after the fact.
+MAX_MCP_RESULT_CHARS = 120000
+
+
+def _cap(text: str, budget: int) -> str:
+    return text if len(text) <= budget else text[:budget] + "...[cut]"
+
+
+def _shrink_to_budget(obj, budget: int) -> str:
+    """Recursively re-serializes obj to a STRING hard-capped at roughly
+    `budget` characters at every level (not just leaves -- a child's own
+    nested structure or repeated JSON-escaping can otherwise blow past the
+    share it was given, which is exactly what let an earlier version of
+    this still come out ten times over budget). Favors BREADTH over depth:
+    a list's or dict's budget is split evenly across its children, so a
+    many-item list (e.g. 6 tabs) keeps every item's short identifying
+    fields (title, index, id) rather than one item's deep nested body
+    crowding the rest out -- which is exactly what a flat character cut
+    did. A string that looks like embedded JSON (Zapier nests a
+    JSON-encoded string inside its own JSON envelope) is parsed and shrunk
+    too, instead of being treated as one opaque blob."""
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        if stripped[:1] in "[{":
+            try:
+                parsed = json.loads(obj)
+            except (json.JSONDecodeError, ValueError):
+                parsed = None
+            if parsed is not None:
+                return _shrink_to_budget(parsed, budget)
+        return _cap(obj, budget)
+
+    if isinstance(obj, list) and obj:
+        # A short list (e.g. 6 tabs) is almost certainly the identifying
+        # structure we actually care about -- split the budget evenly so
+        # every item survives. A LONG list (e.g. hundreds of paragraph
+        # elements inside one tab's body) is the opposite: splitting evenly
+        # would give each item a tiny-but-nonzero floor that adds up right
+        # back to the original size. Past a couple dozen items, keep just a
+        # couple of samples and say how many were dropped instead.
+        if len(obj) > 20:
+            sample_budget = max(budget // 3, 100)
+            parts = [_cap(_shrink_to_budget(item, sample_budget), sample_budget) for item in obj[:2]]
+            parts.append(f"...[{len(obj) - 2} more item(s) omitted]")
+        else:
+            per_item = max(budget // len(obj), 80)
+            parts = [_cap(_shrink_to_budget(item, per_item), per_item) for item in obj]
+        return "[" + ", ".join(parts) + "]"
+
+    if isinstance(obj, dict) and obj:
+        per_item = max(budget // len(obj), 80)
+        parts = [f'"{k}": {_cap(_shrink_to_budget(v, per_item), per_item)}' for k, v in obj.items()]
+        return "{" + ", ".join(parts) + "}"
+
+    return json.dumps(obj)
+
+
+def _sync_wrap_mcp_tool(mcp_tool):
+    """MCP tools only implement an async call (confirmed directly: calling one
+    synchronously raises "StructuredTool does not support sync invocation").
+    This graph runs synchronously end to end -- app.stream()/.invoke(), the
+    same contract the CLI and the Streamlit UI both depend on -- so each one
+    needs a plain sync wrapper rather than pushing the whole graph to async
+    for this one integration. asyncio.run() is safe here specifically because
+    nothing in this graph is already running an event loop."""
+    def _run(**kwargs):
+        raw = asyncio.run(mcp_tool.ainvoke(kwargs))
+        text = str(raw)
+        if len(text) <= MAX_MCP_RESULT_CHARS:
+            return text
+
+        shrunk_text = _shrink_to_budget(raw, MAX_MCP_RESULT_CHARS)
+        if len(shrunk_text) > MAX_MCP_RESULT_CHARS:
+            # _shrink_to_budget hard-caps at every level, so this shouldn't
+            # trigger in practice -- a backstop in case some combination of
+            # separators/brackets adds up across an unusually wide structure.
+            shrunk_text = shrunk_text[:MAX_MCP_RESULT_CHARS]
+        return shrunk_text + (
+            f"\n...[shrunk from {len(text)} characters -- large nested content was "
+            "trimmed, but item counts and labels were kept where possible]"
+        )
+
+    return StructuredTool.from_function(
+        func=_run,
+        name=mcp_tool.name,
+        description=mcp_tool.description,
+        args_schema=mcp_tool.args_schema,
+    )
+
+
+def _load_zapier_tools() -> dict:
+    client = MultiServerMCPClient(
+        {"zapier": {"url": os.environ["ZAPIER_MCP_URL"], "transport": "streamable_http"}}
+    )
+    discovered = asyncio.run(client.get_tools())
+    wrapped = [_sync_wrap_mcp_tool(t) for t in discovered if t.name in ZAPIER_TOOL_NAMES]
+    return {t.name: t for t in wrapped}
+
+
+_zapier_tools = _load_zapier_tools()
+ZAPIER_INSPECT = _zapier_tools["inspect_zapier_actions"]
+ZAPIER_READ = _zapier_tools["execute_zapier_read_action"]
+ZAPIER_WRITE = _zapier_tools["execute_zapier_write_action"]
+
+RESEARCH_TOOLS = [read_section, ZAPIER_INSPECT, ZAPIER_READ]
+WRITE_TOOLS = [update_section, ZAPIER_INSPECT, ZAPIER_WRITE]
+
+# Any tool that can change something outside this process -- the local file or
+# the user's real Google account -- goes through the same human-approval gate.
+APPROVAL_REQUIRED_TOOLS = {"update_section", "execute_zapier_write_action"}
 
 
 class State(TypedDict):
@@ -103,56 +238,116 @@ SUPERVISOR_RETRIES = 3
 REPLY_RETRIES = 2
 
 FINAL_REPLY_PROMPT = (
-    "You are replying to the user on behalf of a notes-editing assistant. The notes "
-    "file has three ## sections: TODO, Ideas, Log. Based only on the conversation so "
-    "far, reply in one or two short sentences: confirm what was just changed, or "
-    "answer the user's question using content that was read earlier. Do not call "
-    "tools, and do not invent sections or content you haven't seen."
+    "You are replying to the user on behalf of an assistant that edits a notes "
+    "file (## sections: TODO, Ideas, Log) and can also read/write the user's "
+    "Google Docs via a connected Zapier integration. Based only on the "
+    "conversation so far, reply in one or two short sentences: confirm what "
+    "was just changed, or answer the user's question using content that was "
+    "read or looked up earlier. Do not call tools, and do not invent sections "
+    "or content you haven't seen -- but don't deny a capability the "
+    "conversation already shows you have, either."
 )
 
 
 SUPERVISOR_PROMPT = (
-    "You are the supervisor of a two-person team editing a markdown notes file "
-    "made of ## sections: TODO, Ideas, Log. You never read or write the file "
+    "You are the supervisor of a two-person team that can edit a markdown "
+    "notes file (## sections: TODO, Ideas, Log) AND read/write the user's "
+    "Google Docs (via a connected Zapier integration). You never touch either "
     "yourself -- you decide who acts next by calling exactly one handoff tool.\n\n"
-    "- route_to_researcher: the researcher can ONLY read a section's content.\n"
-    "- route_to_writer: the writer can ONLY replace a section's entire content. "
-    "It cannot add or remove a single line on its own, so your instructions to it "
-    "must spell out the EXACT full final content the section should end up with.\n"
+    "- route_to_researcher: the researcher can ONLY read -- a notes.md "
+    "section, or a Google Doc.\n"
+    "- route_to_writer: the writer can ONLY write -- replace a notes.md "
+    "section's entire content, or write/append to a Google Doc. It cannot add "
+    "or remove a single line of a notes.md section on its own, so for that "
+    "case your instructions must spell out the EXACT full final content the "
+    "section should end up with.\n"
     "- finish: end the turn and reply to the user.\n\n"
     "Rules:\n"
-    "- Only a read_section result (a plain string you can quote verbatim) counts "
-    "as knowing a section's CURRENT content. If that section was written to by "
-    "update_section any time after that read, the read is stale -- treat it as if "
+    "- You do not know what's currently in notes.md, in any Google Doc, or "
+    "which Zapier actions are enabled, until the researcher has actually "
+    "checked in THIS conversation. Never answer a question about current "
+    "state from assumption or general knowledge -- route to route_to_researcher "
+    "first, every time, even for a simple-sounding 'what's enabled' / 'what "
+    "does X say' question.\n"
+    "- Say explicitly in your instructions whether the target is a notes.md "
+    "section or a Google Doc -- the specialist needs to know which tool to "
+    "use.\n"
+    "- Only a read result (a plain string you can quote verbatim) counts as "
+    "knowing a section's or document's CURRENT content. If that target was "
+    "written to any time after that read, the read is stale -- treat it as if "
     "you never read it.\n"
-    "- If the user wants to add, remove, or otherwise partially change a section, "
-    "and you do not hold a non-stale read_section result for that exact section, "
-    "call route_to_researcher with instructions naming the exact section to read. "
+    "- If the user wants to add, remove, or otherwise partially change a "
+    "section or document, and you do not hold a non-stale read for that exact "
+    "target, call route_to_researcher first, naming the exact target to read. "
     "When in doubt, re-read -- one extra read is cheap, a stale guess is not.\n"
-    "- Once you hold a non-stale read_section result, or the user already gave "
-    "you the exact full content, call route_to_writer with instructions giving "
-    "the section name and the EXACT full new content (existing items plus the "
-    "change, minus anything removed).\n"
+    "- Once you hold a non-stale read, or the user already gave you the exact "
+    "full content, call route_to_writer with instructions giving the target "
+    "and the EXACT full new content (existing content plus the change, minus "
+    "anything removed).\n"
+    "- An inspect_zapier_actions result is a read-only lookup of which actions "
+    "exist and their parameter schemas -- it is metadata about the tools "
+    "themselves, NEVER the user's actual document content, and it NEVER means "
+    "a document was read or written. Whenever the user wants real content "
+    "(document names, text, values) or wants something changed, and the most "
+    "recent result is only an inspect_zapier_actions result -- not yet an "
+    "execute_zapier_read_action or execute_zapier_write_action result -- that "
+    "goal is NOT accomplished yet. Route to the same specialist again so it "
+    "can make the actual execute_zapier_* call with the schema it just "
+    "learned. Never answer with a placeholder like '(list pending)' or "
+    "similar -- either get the real data via execute_zapier_read_action, or "
+    "tell the user you couldn't retrieve it.\n"
     "- If the request is a plain question you can already answer, or there is "
-    "nothing left to do (e.g. a 'Updated section ...' result confirms the edit "
-    "already happened), call finish.\n"
+    "nothing left to do (e.g. an execute_zapier_write_action or update_section "
+    "result confirms the edit already happened), call finish.\n"
     "- If the writer's edit was just rejected by the user (look for an "
     "'[Edit rejected by user]' message), take their feedback into account and act "
     "again -- route_to_writer with revised instructions, route_to_researcher if "
-    "you need more information, or finish if you should ask the user something."
+    "you need more information, or finish if you should ask the user something.\n"
+    "- If a specialist's last message is plain text (no tool call) saying it's "
+    "missing required information, do not re-route hoping for a different "
+    "outcome -- call finish and either explain the limitation or ask the user "
+    "for exactly what's missing (e.g. the document's exact name or ID)."
 )
 
 RESEARCHER_PROMPT = (
-    "You are the research specialist. You can only call read_section. Follow "
-    "the supervisor's instructions exactly: call read_section for the section "
-    "named in your instructions."
+    "You are the research specialist. You can only read, never write.\n"
+    "- notes.md section: call read_section with the section name.\n"
+    "- Google Doc (or anything else connected via Zapier): first call "
+    "inspect_zapier_actions with no arguments to get the enabled action's "
+    "exact action, selected_api, tool_name, and params schema. Then call "
+    "execute_zapier_read_action with those exact resolved values, filled in "
+    "with whatever specific document/target the supervisor's instructions "
+    "describe, to actually read the content. Only resolve a REQUIRED param "
+    "you don't have a value for (e.g. via a further inspect_zapier_actions "
+    "call with enum_property set). Never drill into an OPTIONAL param's "
+    "dynamic enum (e.g. a 'drive' or 'folder' dropdown) just to be thorough "
+    "-- leave optional params out entirely unless the user specifically gave "
+    "you a value for one. If a REQUIRED param's value isn't in the "
+    "supervisor's instructions and you have no way to get it, stop and say "
+    "so in plain text -- do not guess a value, and do not keep calling "
+    "inspect_zapier_actions hoping an answer appears.\n"
+    "Follow the supervisor's instructions exactly."
 )
 
 WRITER_PROMPT = (
-    "You are the writing specialist. You can only call update_section. Follow "
-    "the supervisor's instructions exactly: call update_section with the exact "
-    "section name and exact full new content given to you. Do not improvise "
-    "content beyond what the instructions specify."
+    "You are the writing specialist. You can only write, never read.\n"
+    "- notes.md section: call update_section with the exact section name and "
+    "exact full new content given to you.\n"
+    "- Google Doc (or anything else connected via Zapier): first call "
+    "inspect_zapier_actions with no arguments to get the enabled action's "
+    "exact action, selected_api, tool_name, and params schema. Then call "
+    "execute_zapier_write_action with those exact resolved values, filled in "
+    "with the exact content the supervisor's instructions describe, to "
+    "actually make the change. Only resolve a REQUIRED param you don't have "
+    "a value for (e.g. via a further inspect_zapier_actions call with "
+    "enum_property set). Never drill into an OPTIONAL param's dynamic enum "
+    "(e.g. a 'drive' or 'folder' dropdown) just to be thorough -- leave "
+    "optional params out entirely unless the user specifically gave you a "
+    "value for one. If a REQUIRED param's value isn't in the supervisor's "
+    "instructions and you have no way to get it, stop and say so in plain "
+    "text -- do not guess a value, and do not keep calling "
+    "inspect_zapier_actions hoping an answer appears.\n"
+    "Do not improvise content beyond what the instructions specify."
 )
 
 
@@ -315,12 +510,12 @@ def route_after_check(state: State) -> str:
         # check_repeat injected a correction instead of letting the call through
         return "supervisor"
     tool_call = last_message.tool_calls[0]
-    return "approval" if tool_call["name"] == "update_section" else "tools"
+    return "approval" if tool_call["name"] in APPROVAL_REQUIRED_TOOLS else "tools"
 
 
 def approval(state: State) -> State:
     last_message = state["messages"][-1]
-    tool_call = next(tc for tc in last_message.tool_calls if tc["name"] == "update_section")
+    tool_call = next(tc for tc in last_message.tool_calls if tc["name"] in APPROVAL_REQUIRED_TOOLS)
 
     decision = interrupt({"tool": tool_call["name"], "args": tool_call["args"]})
 

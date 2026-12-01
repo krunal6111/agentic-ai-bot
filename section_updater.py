@@ -202,7 +202,12 @@ def ask_approval(payload: dict) -> dict:
     return {"approved": False}
 
 
-RECURSION_LIMIT = 16
+# A Zapier round trip (specialist -> check_repeat -> tools -> back to
+# supervisor) costs 4 graph steps, and resolving an unfamiliar action's
+# schema can take 3-4 such round trips (list apps -> list an app's actions ->
+# resolve the chosen action's params) before the real execute_zapier_* call
+# even happens -- 16 wasn't enough headroom for that plus a final answer.
+RECURSION_LIMIT = 40
 CONNECTION_RETRIES = 2
 CONNECTION_RETRY_DELAY_SECONDS = 2
 
