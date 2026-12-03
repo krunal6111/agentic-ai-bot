@@ -1,5 +1,6 @@
 langgraph
 langchain-groq
+langchain-google-genai  # Gemini on Vertex AI, used by the multi-agent graph
 python-dotenv
 langgraph-checkpoint-sqlite
 grandalf  # only needed for graph.get_graph().draw_ascii()

@@ -16,9 +16,12 @@ whatever comes back -- including mid-turn, if the previous rerun stopped at
 an approval interrupt.
 
 The "which agent is doing what" live display (the user's actual request)
-drives directly off app.stream(..., stream_mode="updates"): each node's
-update becomes a step in a chat-style step timeline (st.status(type="step")),
-the same pattern Claude/ChatGPT use for tool-call timelines.
+drives directly off app.stream(..., stream_mode="updates", subgraphs=True):
+each node's update becomes a step in a chat-style step timeline
+(st.status(type="step")), the same pattern Claude/ChatGPT use for tool-call
+timelines. subgraphs=True matters: the specialists run their tool loops in
+private subgraphs, so without it the live view would only ever see the
+supervisor delegating and the final reports, none of the work in between.
 """
 
 import logging
@@ -28,14 +31,13 @@ from pathlib import Path
 
 import streamlit as st
 from dotenv import load_dotenv
-from groq import APIConnectionError
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
-from multi_agent_section_updater import build_app
-from section_updater import CONNECTION_RETRIES, CONNECTION_RETRY_DELAY_SECONDS, NOTES_PATH, RECURSION_LIMIT
+from multi_agent_section_updater import SPECIALIST_FOR_TOOL, build_app
+from section_updater import NOTES_PATH, RECURSION_LIMIT
 
 load_dotenv(override=True)
 
@@ -85,18 +87,20 @@ def get_logger():
 logger = get_logger()
 
 
-def log_message(thread_id, m):
+def log_message(thread_id, m, where="supervisor"):
     tag = f"{m.type}:{getattr(m, 'name', None)}" if getattr(m, "name", None) else m.type
     tool_calls = getattr(m, "tool_calls", None)
     suffix = f" tool_calls={tool_calls}" if tool_calls else ""
-    logger.info(f"[{thread_id}] [{tag}] {str(m.content)!r}{suffix}")
+    logger.info(f"[{thread_id}] [{where}] [{tag}] {m.text!r}{suffix}")
 
 
 # ---------------------------------------------------------------------------
-# Turning the persisted message list into something renderable. There's no
-# separate "steps" bookkeeping anywhere -- a turn's steps are just its
-# intermediate messages, reclassified on the fly, whether we're replaying
-# finished history or catching up mid-stream after an approval pause.
+# Turning messages into something renderable. There's no separate "steps"
+# bookkeeping anywhere -- a turn's steps are just its intermediate messages,
+# reclassified on the fly. Two sources: the live stream sees everything,
+# including each specialist's private tool calls; replayed history only has
+# the supervisor's own state -- delegations and reports -- because that's all
+# the shared state holds now.
 # ---------------------------------------------------------------------------
 
 STEP_LABELS = {
@@ -107,45 +111,52 @@ STEP_LABELS = {
     "execute_zapier_write_action": ("Wrote to a connected app", ":material/edit_note:"),
 }
 
+# Markers the specialists' execute node puts at the start of a tool result
+# when it answers a call without running it normally.
+RESULT_MARKERS = {
+    "[Rejected by user]": ("Edit rejected", ":material/undo:"),
+    "[duplicate]": ("Skipped a repeated call", ":material/warning:"),
+    "[error]": ("A step failed", ":material/error:"),
+}
+
 
 def describe_event(message):
     """(label, icon, detail) for a message worth showing as a step in the
     timeline, or None if it shouldn't appear at all (e.g. a specialist's bare
     tool-call proposal, which is a decision, not a result)."""
-    if message.type == "tool":
-        tool_name = getattr(message, "name", None) or "tool"
-        label, icon = STEP_LABELS.get(tool_name, (f"Called {tool_name}", ":material/bolt:"))
-        return label, icon, str(message.content)
-    if message.type == "human":
-        content = str(message.content)
-        if content.startswith("[Edit rejected by user]"):
-            return "Edit rejected -- revising", ":material/undo:", content
-        if content.startswith("[system note]"):
-            return "Caught a mistake -- reconsidering", ":material/warning:", content
-        return None  # a real user message, not a step
-    return None  # an AIMessage proposing a tool call, or anything else
-
-
-def is_new_user_turn(message) -> bool:
-    return message.type == "human" and describe_event(message) is None
+    if message.type == "ai" and getattr(message, "name", None) == "supervisor" and message.tool_calls:
+        call = message.tool_calls[0]
+        specialist = SPECIALIST_FOR_TOOL.get(call["name"], call["name"])
+        return f"Asked the {specialist}", ":material/assignment:", call["args"].get("instructions", "")
+    if message.type != "tool":
+        return None
+    content = message.text
+    name = getattr(message, "name", None) or "tool"
+    if name in SPECIALIST_FOR_TOOL.values():
+        return f"{name.capitalize()} reported back", ":material/summarize:", content
+    for marker, (label, icon) in RESULT_MARKERS.items():
+        if content.startswith(marker):
+            return label, icon, content
+    label, icon = STEP_LABELS.get(name, (f"Called {name}", ":material/bolt:"))
+    return label, icon, content
 
 
 def build_turns(messages):
-    """Group the full persisted message list into real user turns:
+    """Group the supervisor's persisted message list into user turns:
     {"user": str, "events": [(label, icon, detail), ...], "reply": str | None}.
     reply is None for a turn still in progress (e.g. paused on approval)."""
     turns = []
     current = None
     for m in messages:
-        if is_new_user_turn(m):
+        if m.type == "human":
             if current is not None:
                 turns.append(current)
-            current = {"user": m.content, "events": [], "reply": None}
+            current = {"user": m.text, "events": [], "reply": None}
             continue
         if current is None:
             continue
-        if m.type == "ai" and getattr(m, "name", None) == "supervisor":
-            current["reply"] = m.content
+        if m.type == "ai" and getattr(m, "name", None) == "supervisor" and not m.tool_calls:
+            current["reply"] = m.text
             continue
         event = describe_event(m)
         if event is not None:
@@ -174,30 +185,8 @@ def render_steps(events, live=False):
 
 
 # ---------------------------------------------------------------------------
-# Driving the graph. A small generator with its own connection-retry handling
-# (mirrors section_updater.py's run_graph, but kept separate rather than
-# reused -- that function is console-print-based and already battle-tested by
-# the CLI exercises; duplicating ~10 lines here is lower-risk than reshaping
-# it to also serve a live UI).
+# Driving the graph.
 # ---------------------------------------------------------------------------
-
-
-def stream_turn(update, run_config):
-    """Yields each {node_name: state_update} chunk as the graph runs, retrying
-    a transient connection failure. Returns normally on a clean finish or on
-    hitting an interrupt -- callers tell the difference via app.get_state()."""
-    for attempt in range(CONNECTION_RETRIES + 1):
-        try:
-            for chunk in app.stream(update, config=run_config, stream_mode="updates"):
-                yield chunk
-                if "__interrupt__" in chunk:
-                    return
-            return
-        except APIConnectionError:
-            if attempt == CONNECTION_RETRIES:
-                raise
-            st.toast(f"Connection to Groq failed -- retrying ({attempt + 1}/{CONNECTION_RETRIES})...")
-            time.sleep(CONNECTION_RETRY_DELAY_SECONDS)
 
 
 def run_live_turn(update, run_config):
@@ -216,20 +205,28 @@ def run_live_turn(update, run_config):
         step_count = 0
         try:
             with status:
-                for chunk in stream_turn(update, run_config):
+                # With subgraphs=True each chunk is (namespace, update): namespace
+                # is () for the supervisor's own graph, or ("researcher:<id>",)
+                # for work happening inside a specialist's private subgraph.
+                for namespace, chunk in app.stream(
+                    update, config=run_config, stream_mode="updates", subgraphs=True
+                ):
                     if "__interrupt__" in chunk:
                         logger.info(f"[{thread_id}] [interrupt] {chunk['__interrupt__'][0].value!r}")
                         status.update(label="Waiting for your approval below", state="running")
                         st.rerun()
+                    where = namespace[0].split(":")[0] if namespace else "supervisor"
                     for node_update in chunk.values():
                         if not isinstance(node_update, dict):
                             continue
                         for m in node_update.get("messages", []):
-                            log_message(thread_id, m)
+                            log_message(thread_id, m, where)
                             event = describe_event(m)
                             if event is None:
                                 continue
                             label, icon, detail = event
+                            if namespace:
+                                label = f"{where.capitalize()}: {label}"
                             with st.status(label, type="step", state="complete"):
                                 if detail:
                                     st.caption(detail)
@@ -240,11 +237,11 @@ def run_live_turn(update, run_config):
             status.update(label="Got stuck looping", state="error")
             st.error(f"Didn't converge within {RECURSION_LIMIT} steps -- try rephrasing your request.")
             return
-        except APIConnectionError:
-            logger.info(f"[{thread_id}] [error] connection failed")
-            status.update(label="Connection failed", state="error")
-            st.error("Could not reach Groq after retrying. Your progress is saved -- just try again.")
-            return
+        except Exception as e:
+            # Logged before re-raising: an uncaught error used to leave no
+            # trace in the log at all, only in the browser.
+            logger.info(f"[{thread_id}] [error] {type(e).__name__}: {e}")
+            raise
     st.rerun()
 
 
@@ -286,8 +283,10 @@ for turn in turns:
                 st.write(turn["reply"])
 
 # A pending approval interrupt takes over the input area instead of chat_input.
-pending_task = existing.tasks[0] if existing.next and existing.tasks else None
-pending_interrupt = pending_task.interrupts[0].value if pending_task and pending_task.interrupts else None
+# It's raised inside the writer's subgraph but surfaces on the parent's task
+# for the writer node, so it's visible right here.
+pending_interrupts = [i.value for task in existing.tasks for i in task.interrupts]
+pending_interrupt = pending_interrupts[0] if pending_interrupts else None
 
 if pending_interrupt is not None:
     with st.form("approval_form", border=True):
